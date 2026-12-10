@@ -6,7 +6,14 @@ from typing import List, Optional
 
 from bs4 import BeautifulSoup
 
-from modules.website_audit import safe_passive_fetch, validate_public_http_url
+from modules.website_audit import (
+    ConnectionFailureError,
+    DEFAULT_REQUEST_TIMEOUT,
+    DNSResolutionError,
+    URLValidationError,
+    safe_passive_fetch,
+    validate_public_http_url,
+)
 
 
 @dataclass
@@ -51,7 +58,9 @@ def run_workflow_test(
 ) -> WorkflowTestResult:
     if not steps:
         raise ValueError("Workflow must contain at least one step.")
-    validate_public_http_url(target_base_url)
+
+    clean_base_url = target_base_url.strip()
+    validate_public_http_url(clean_base_url)
 
     has_auth = any(s.is_authenticated_step for s in steps)
     results: List[WorkflowStepResult] = []
@@ -59,12 +68,13 @@ def run_workflow_test(
     failed_name: Optional[str] = None
 
     for idx, step in enumerate(steps, start=1):
+        step_url_clean = step.url.strip()
         if step.is_authenticated_step:
             results.append(
                 WorkflowStepResult(
                     step_index=idx,
                     name=step.name,
-                    url=step.url,
+                    url=step_url_clean,
                     is_authenticated_step=True,
                     passed=True,
                     skipped=True,
@@ -77,23 +87,57 @@ def run_workflow_test(
             continue
 
         try:
-            step_url = validate_public_http_url(step.url)
-            final_url, status_code, html, _, elapsed_ms = safe_passive_fetch(
-                step_url, method="GET", timeout=9.0
+            final_url, status_code, html, redirect_chain, elapsed_ms = safe_passive_fetch(
+                step_url_clean, method="GET", timeout=DEFAULT_REQUEST_TIMEOUT
             )
-        except Exception as exc:
+            step_url = redirect_chain[0]
+        except URLValidationError as exc:
             results.append(
                 WorkflowStepResult(
                     step_index=idx,
                     name=step.name,
-                    url=step.url,
+                    url=step_url_clean,
                     is_authenticated_step=False,
                     passed=False,
                     skipped=False,
                     status_code=None,
                     response_time_ms=0,
                     evidence=str(exc),
-                    error_type="Navigation Failure",
+                    error_type="URL / SSRF Validation Error",
+                )
+            )
+            failed_idx, failed_name = idx, step.name
+            break
+        except DNSResolutionError as exc:
+            results.append(
+                WorkflowStepResult(
+                    step_index=idx,
+                    name=step.name,
+                    url=step_url_clean,
+                    is_authenticated_step=False,
+                    passed=False,
+                    skipped=False,
+                    status_code=None,
+                    response_time_ms=0,
+                    evidence=str(exc),
+                    error_type="DNS Failure",
+                )
+            )
+            failed_idx, failed_name = idx, step.name
+            break
+        except ConnectionFailureError as exc:
+            results.append(
+                WorkflowStepResult(
+                    step_index=idx,
+                    name=step.name,
+                    url=step_url_clean,
+                    is_authenticated_step=False,
+                    passed=False,
+                    skipped=False,
+                    status_code=None,
+                    response_time_ms=0,
+                    evidence=str(exc),
+                    error_type="Connection Failure",
                 )
             )
             failed_idx, failed_name = idx, step.name
@@ -111,7 +155,7 @@ def run_workflow_test(
                     status_code=status_code,
                     response_time_ms=elapsed_ms,
                     evidence=f"Expected HTTP {step.expected_status}, received HTTP {status_code} at {final_url}.",
-                    error_type="Navigation Failure",
+                    error_type="HTTP Error",
                 )
             )
             failed_idx, failed_name = idx, step.name
@@ -131,7 +175,7 @@ def run_workflow_test(
                         skipped=False,
                         status_code=status_code,
                         response_time_ms=elapsed_ms,
-                        evidence=f'Expected selector "{step.expected_selector}" not found.',
+                        evidence=f'Expected selector "{step.expected_selector.strip()}" not found at {final_url}.',
                         error_type="Selector Missing",
                     )
                 )
@@ -151,7 +195,7 @@ def run_workflow_test(
                         skipped=False,
                         status_code=status_code,
                         response_time_ms=elapsed_ms,
-                        evidence=f'Expected text "{step.expected_text}" not present in page body.',
+                        evidence=f'Expected text "{step.expected_text.strip()}" not present in page body at {final_url}.',
                         error_type="Text Missing",
                     )
                 )
@@ -171,7 +215,7 @@ def run_workflow_test(
                         skipped=False,
                         status_code=status_code,
                         response_time_ms=elapsed_ms,
-                        evidence="Required <form> element missing from page.",
+                        evidence=f"Required <form> element missing from page at {final_url}.",
                         error_type="Observable Form Error",
                     )
                 )
@@ -188,13 +232,13 @@ def run_workflow_test(
                 skipped=False,
                 status_code=status_code,
                 response_time_ms=elapsed_ms,
-                evidence=f"HTTP {status_code} verified in {elapsed_ms} ms.",
+                evidence=f"HTTP {status_code} verified in {elapsed_ms} ms at {final_url}.",
             )
         )
 
     return WorkflowTestResult(
         workflow_name=workflow_name or "Public Portal Journey",
-        target_base_url=target_base_url,
+        target_base_url=clean_base_url,
         workflow_scope=(
             "Authenticated Steps Skipped (Policy Safe)" if has_auth else "Public Pages Only"
         ),

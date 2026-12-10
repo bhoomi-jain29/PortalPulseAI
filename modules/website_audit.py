@@ -20,6 +20,27 @@ BLOCKED_HOSTS = {
     "metadata",
 }
 
+DEFAULT_REQUEST_TIMEOUT = 10.0
+DEFAULT_MAX_BYTES = 1_500_000
+DEFAULT_MAX_REDIRECTS = 5
+DEFAULT_HTTP_HEADERS = {
+    "User-Agent": "PortalPulseAI-PassiveAuditor/1.0 (+https://github.com/portalpulse-ai)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+class URLValidationError(ValueError):
+    """Raised when a URL fails scheme or SSRF safety validation."""
+
+
+class DNSResolutionError(ValueError):
+    """Raised when DNS resolution fails for a public hostname."""
+
+
+class ConnectionFailureError(RuntimeError):
+    """Raised when an HTTP/TLS transport connection fails or times out."""
+
 
 def is_private_or_reserved_ip(ip_str: str) -> bool:
     try:
@@ -36,76 +57,132 @@ def is_private_or_reserved_ip(ip_str: str) -> bool:
     )
 
 
+def _resolve_public_ips(hostname: str, port: int) -> List[str]:
+    """Resolve hostname via socket.getaddrinfo with IPv4 fallback and transient retry."""
+    last_exc: Optional[OSError] = None
+    families = (socket.AF_UNSPEC, socket.AF_INET)
+
+    for attempt in range(2):
+        for family in families:
+            try:
+                infos = socket.getaddrinfo(
+                    hostname,
+                    port,
+                    family=family,
+                    type=socket.SOCK_STREAM,
+                )
+                ips = [info[4][0] for info in infos if info and len(info) > 4 and info[4]]
+                if ips:
+                    return ips
+            except socket.gaierror as exc:
+                last_exc = exc
+        if attempt == 0:
+            time.sleep(0.15)
+
+    raise DNSResolutionError(f"DNS resolution failed for {hostname}: {last_exc}")
+
+
 def validate_public_http_url(raw_url: str) -> str:
     url = raw_url.strip()
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
-        raise ValueError("Only http:// and https:// URLs are allowed.")
-    hostname = (parsed.hostname or "").lower()
-    if not hostname:
-        raise ValueError("URL hostname is missing.")
+        raise URLValidationError("Only http:// and https:// URLs are allowed.")
+    raw_host = (parsed.hostname or "").rstrip(".").lower()
+    if not raw_host:
+        raise URLValidationError("URL hostname is missing.")
+
+    try:
+        hostname = raw_host.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise URLValidationError(f"Invalid hostname encoding: {raw_host}") from exc
+
     if (
         hostname in BLOCKED_HOSTS
         or hostname.endswith(".local")
         or hostname.endswith(".internal")
         or hostname.endswith(".localhost")
     ):
-        raise ValueError(f"Blocked local or internal hostname: {hostname}")
+        raise URLValidationError(f"Blocked local or internal hostname: {hostname}")
 
     try:
         ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
         if is_private_or_reserved_ip(hostname):
-            raise ValueError(f"Blocked private or reserved IP address: {hostname}")
+            raise URLValidationError(f"Blocked private or reserved IP address: {hostname}")
         return url
-    except ValueError as exc:
-        if "Blocked private" in str(exc):
-            raise
 
-    try:
-        infos = socket.getaddrinfo(hostname, None)
-    except socket.gaierror as exc:
-        raise ValueError(f"DNS resolution failed for {hostname}: {exc}") from exc
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    resolved_ips = _resolve_public_ips(hostname, port)
 
-    if not infos:
-        raise ValueError(f"No DNS records found for {hostname}")
-
-    for info in infos:
-        resolved_ip = info[4][0]
+    for resolved_ip in resolved_ips:
         if is_private_or_reserved_ip(resolved_ip):
-            raise ValueError(
+            raise URLValidationError(
                 f"DNS for {hostname} resolved to restricted address {resolved_ip}; blocked."
             )
     return url
 
 
+def _is_dns_exception(exc: BaseException) -> bool:
+    seen = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, socket.gaierror):
+            return True
+        msg = str(cur).lower()
+        if (
+            "nameresolutionerror" in msg
+            or "name or service not known" in msg
+            or "temporary failure in name resolution" in msg
+            or "getaddrinfo failed" in msg
+            or getattr(cur, "errno", None)
+            in (getattr(socket, "EAI_AGAIN", -3), getattr(socket, "EAI_NONAME", -2))
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def safe_passive_fetch(
     raw_url: str,
     method: str = "GET",
-    timeout: float = 10.0,
-    max_bytes: int = 1_500_000,
-    max_redirects: int = 5,
+    timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
 ) -> Tuple[str, int, str, List[str], int]:
     current_url = validate_public_http_url(raw_url)
     redirect_chain = [current_url]
-    headers = {"User-Agent": "PortalPulseAI-PassiveAuditor/1.0"}
     started = time.perf_counter()
 
     for hop in range(max_redirects + 1):
-        resp = requests.request(
-            method=method,
-            url=current_url,
-            headers=headers,
-            timeout=timeout,
-            allow_redirects=False,
-            stream=True,
-        )
+        try:
+            resp = requests.request(
+                method=method,
+                url=current_url,
+                headers=DEFAULT_HTTP_HEADERS,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+        except requests.exceptions.RequestException as exc:
+            if _is_dns_exception(exc):
+                host = urlparse(current_url).hostname or current_url
+                raise DNSResolutionError(f"DNS resolution failed for {host}: {exc}") from exc
+            raise ConnectionFailureError(f"Connection failed for {current_url}: {exc}") from exc
+
         if resp.status_code in (301, 302, 303, 307, 308):
             loc = resp.headers.get("Location")
             resp.close()
             if not loc:
-                raise ValueError(f"Redirect ({resp.status_code}) missing Location header.")
+                raise ConnectionFailureError(
+                    f"Redirect ({resp.status_code}) missing Location header at {current_url}."
+                )
             if hop == max_redirects:
-                raise ValueError(f"Exceeded maximum redirects ({max_redirects}).")
+                raise ConnectionFailureError(
+                    f"Exceeded maximum redirects ({max_redirects}) from {redirect_chain[0]}."
+                )
             next_url = urljoin(current_url, loc)
             current_url = validate_public_http_url(next_url)
             redirect_chain.append(current_url)
@@ -113,21 +190,26 @@ def safe_passive_fetch(
 
         chunks = []
         total = 0
-        if method == "GET":
-            for chunk in resp.iter_content(chunk_size=16384):
-                if not chunk:
-                    continue
-                if total + len(chunk) > max_bytes:
-                    chunks.append(chunk[: max_bytes - total])
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-        resp.close()
+        try:
+            if method == "GET":
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    if total + len(chunk) > max_bytes:
+                        chunks.append(chunk[: max_bytes - total])
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+        except requests.exceptions.RequestException as exc:
+            raise ConnectionFailureError(f"Response read failed for {current_url}: {exc}") from exc
+        finally:
+            resp.close()
+
         body = b"".join(chunks).decode("utf-8", errors="replace")
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return current_url, resp.status_code, body, redirect_chain, elapsed_ms
 
-    raise ValueError("Redirect loop exceeded limit.")
+    raise ConnectionFailureError("Redirect loop exceeded limit.")
 
 
 @dataclass
@@ -170,13 +252,15 @@ class WebsiteAuditResult:
 
 def run_website_audit(raw_url: str, category: str = "Other Public Website") -> WebsiteAuditResult:
     scanned_at = datetime.now(timezone.utc).isoformat()
-    validated_url = validate_public_http_url(raw_url)
+    clean_url = raw_url.strip()
 
     try:
         final_url, status_code, html, redirect_chain, elapsed_ms = safe_passive_fetch(
-            validated_url, method="GET"
+            clean_url, method="GET", timeout=DEFAULT_REQUEST_TIMEOUT
         )
-    except Exception as exc:
+    except URLValidationError:
+        raise
+    except (DNSResolutionError, ConnectionFailureError) as exc:
         finding = AuditFinding(
             id="avail-unreachable",
             category="Availability",
@@ -185,16 +269,16 @@ def run_website_audit(raw_url: str, category: str = "Other Public Website") -> W
             evidence=str(exc),
         )
         return WebsiteAuditResult(
-            url=validated_url,
-            final_url=validated_url,
+            url=clean_url,
+            final_url=clean_url,
             category=category,
             available=False,
             status_code=None,
             response_time_ms=0,
             page_title="Unavailable",
-            https_used=validated_url.startswith("https://"),
+            https_used=clean_url.startswith("https://"),
             redirect_count=0,
-            redirect_chain=[validated_url],
+            redirect_chain=[clean_url],
             broken_links=[],
             checked_links_count=0,
             total_links_found=0,
@@ -206,11 +290,12 @@ def run_website_audit(raw_url: str, category: str = "Other Public Website") -> W
             forms_without_labels_count=0,
             has_lang_attr=False,
             findings=[finding],
-            health_summary=f"Target {validated_url} unreachable: {exc}",
+            health_summary=f"Target {clean_url} unreachable: {exc}",
             health_status="Critical",
             scanned_at=scanned_at,
         )
 
+    validated_url = redirect_chain[0]
     final_parsed = urlparse(final_url)
     https_used = final_parsed.scheme == "https"
     redirect_count = max(0, len(redirect_chain) - 1)

@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+from modules.website_audit import AuditFinding, WebsiteAuditResult
+from modules.workflow_testing import WorkflowStepResult, WorkflowTestResult
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "portalpulse_py.db"
 
@@ -24,6 +27,21 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
             payload_json TEXT NOT NULL,
             scanned_at TEXT NOT NULL,
             is_demo INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workflow_name TEXT NOT NULL,
+            target_base_url TEXT NOT NULL,
+            workflow_scope TEXT NOT NULL,
+            overall_passed INTEGER NOT NULL,
+            failed_step_index INTEGER,
+            failed_step_name TEXT,
+            payload_json TEXT NOT NULL,
+            tested_at TEXT NOT NULL
         )
         """
     )
@@ -102,6 +120,90 @@ def save_scan_record(
 
     conn.commit()
     return alerts
+
+
+def save_workflow_run(conn: sqlite3.Connection, workflow_dict: Dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO workflow_runs (
+            workflow_name, target_base_url, workflow_scope, overall_passed,
+            failed_step_index, failed_step_name, payload_json, tested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            workflow_dict["workflow_name"],
+            workflow_dict["target_base_url"],
+            workflow_dict["workflow_scope"],
+            1 if workflow_dict["overall_passed"] else 0,
+            workflow_dict.get("failed_step_index"),
+            workflow_dict.get("failed_step_name"),
+            json.dumps(workflow_dict),
+            workflow_dict["tested_at"],
+        ),
+    )
+    conn.commit()
+
+
+def fetch_latest_audit(
+    conn: sqlite3.Connection, include_demo: bool = False
+) -> Optional[WebsiteAuditResult]:
+    query = (
+        "SELECT payload_json FROM scans ORDER BY id DESC LIMIT 1"
+        if include_demo
+        else "SELECT payload_json FROM scans WHERE is_demo = 0 ORDER BY id DESC LIMIT 1"
+    )
+    row = conn.execute(query).fetchone()
+    if not row:
+        return None
+    data = json.loads(row[0])
+    findings = [AuditFinding(**f) for f in data.get("findings", [])]
+    return WebsiteAuditResult(
+        url=data["url"],
+        final_url=data.get("final_url", data["url"]),
+        category=data.get("category", "Other Public Website"),
+        available=bool(data.get("available", False)),
+        status_code=data.get("status_code"),
+        response_time_ms=int(data.get("response_time_ms", 0)),
+        page_title=data.get("page_title", ""),
+        https_used=bool(data.get("https_used", False)),
+        redirect_count=int(data.get("redirect_count", 0)),
+        redirect_chain=list(data.get("redirect_chain", [])),
+        broken_links=list(data.get("broken_links", [])),
+        checked_links_count=int(data.get("checked_links_count", 0)),
+        total_links_found=int(data.get("total_links_found", 0)),
+        missing_alt_count=int(data.get("missing_alt_count", 0)),
+        total_images_count=int(data.get("total_images_count", 0)),
+        has_viewport_meta=bool(data.get("has_viewport_meta", False)),
+        viewport_content=data.get("viewport_content", ""),
+        forms_count=int(data.get("forms_count", 0)),
+        forms_without_labels_count=int(data.get("forms_without_labels_count", 0)),
+        has_lang_attr=bool(data.get("has_lang_attr", False)),
+        findings=findings,
+        health_summary=data.get("health_summary", ""),
+        health_status=data.get("health_status", "Healthy"),
+        scanned_at=data.get("scanned_at", ""),
+        is_demo=bool(data.get("is_demo", False)),
+    )
+
+
+def fetch_latest_workflow_run(conn: sqlite3.Connection) -> Optional[WorkflowTestResult]:
+    row = conn.execute(
+        "SELECT payload_json FROM workflow_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    data = json.loads(row[0])
+    steps = [WorkflowStepResult(**s) for s in data.get("steps", [])]
+    return WorkflowTestResult(
+        workflow_name=data["workflow_name"],
+        target_base_url=data["target_base_url"],
+        workflow_scope=data["workflow_scope"],
+        overall_passed=bool(data["overall_passed"]),
+        failed_step_index=data.get("failed_step_index"),
+        failed_step_name=data.get("failed_step_name"),
+        steps=steps,
+        tested_at=data.get("tested_at", ""),
+    )
 
 
 def save_url_check(

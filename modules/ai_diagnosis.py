@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 from modules.website_audit import AuditFinding, WebsiteAuditResult
@@ -18,9 +18,18 @@ class DiagnosisItem:
     recommended_solution: str
 
 
+@dataclass
+class DiagnosisSummary:
+    has_context: bool
+    status: str  # "No Data" | "No significant issues detected" | "Issues Detected"
+    target_label: str
+    confirmed_checks: List[str] = field(default_factory=list)
+    items: List[DiagnosisItem] = field(default_factory=list)
+
+
 _DETERMINISTIC_RULES = {
     "avail-unreachable": (
-        "Possible reasons may include origin server downtime, DNS failure, firewall blocking, or network timeout. Backend server logs are required to confirm.",
+        "Possible reasons may include origin server downtime, DNS lookup failure, firewall/WAF blocking, or network timeout. Server logs are required to confirm the internal cause.",
         "Visitors cannot load the portal or complete public services.",
         "Verify DNS records, origin web server uptime, TLS certificates, and CDN/WAF access policies.",
     ),
@@ -76,6 +85,37 @@ _DETERMINISTIC_RULES = {
     ),
 }
 
+_WORKFLOW_REASON_BY_TYPE = {
+    "DNS Failure": (
+        "Possible reasons may include an unreachable DNS resolver, temporary lookup failure, or a mistyped/unregistered domain name.",
+        "Verify domain spelling and test DNS resolution from the runtime environment.",
+    ),
+    "Connection Failure": (
+        "Possible reasons may include target server timeout, TLS handshake failure, firewall blocking, or connection refusal. Server logs are needed to confirm.",
+        "Verify origin server reachability, TLS certificates, and timeout limits.",
+    ),
+    "HTTP Error": (
+        "Possible reasons may include deleted routes, missing pages (404), access restrictions (403), or server exceptions (5xx).",
+        "Verify the URL path and inspect server routing or application logs for the failing HTTP status.",
+    ),
+    "Selector Missing": (
+        "Possible reasons may include changed HTML structure, client-side JavaScript rendering not present in static HTML, or an unexpected landing page.",
+        "Confirm the expected CSS selector exists in the server-rendered HTML response.",
+    ),
+    "Text Missing": (
+        "Possible reasons may include updated page copy, localization differences, or a redirect to a different page.",
+        "Compare the rendered page content against the expected text assertion.",
+    ),
+    "Observable Form Error": (
+        "Possible reasons may include missing form markup, validation errors, or session notices shown on the page.",
+        "Inspect the public form markup and any visible validation messages on the step URL.",
+    ),
+    "URL / SSRF Validation Error": (
+        "The step URL failed safety validation (only public http:// and https:// addresses are allowed).",
+        "Provide a valid public http:// or https:// URL.",
+    ),
+}
+
 
 def diagnose_finding(finding: AuditFinding) -> DiagnosisItem:
     reason, impact, solution = _DETERMINISTIC_RULES.get(
@@ -109,20 +149,83 @@ def build_diagnosis_report(
     if workflow is not None and not workflow.overall_passed:
         failed = next((s for s in workflow.steps if not s.passed and not s.skipped), None)
         if failed:
-            reason = (
-                "Possible reasons may include form validation errors, missing form elements, or session notices shown on the page."
-                if failed.error_type == "Observable Form Error"
-                else "Possible reasons may include changed routes, missing DOM selectors, or upstream page errors."
+            reason, solution = _WORKFLOW_REASON_BY_TYPE.get(
+                failed.error_type or "",
+                (
+                    "Possible reasons may include changed routes, missing DOM selectors, or upstream page errors.",
+                    "Verify route HTTP response and expected DOM markup on the failing step.",
+                ),
             )
             items.append(
                 DiagnosisItem(
                     id=f"workflow-step-{failed.step_index}",
-                    problem_name=f"Workflow Failure at Step {failed.step_index}: {failed.name}",
+                    problem_name=f"Workflow Failure at Step {failed.step_index} ({failed.error_type or 'Failure'}): {failed.name}",
                     actual_evidence=failed.evidence,
                     possible_reason=reason,
                     user_impact=f'Users executing "{workflow.workflow_name}" cannot proceed past step {failed.step_index}.',
-                    severity="High",
-                    recommended_solution="Verify route HTTP response and expected DOM markup on the failing step.",
+                    severity="Critical"
+                    if failed.error_type in ("DNS Failure", "Connection Failure")
+                    else "High",
+                    recommended_solution=solution,
                 )
             )
     return items
+
+
+def build_diagnosis_summary(
+    audit: Optional[WebsiteAuditResult] = None,
+    workflow: Optional[WorkflowTestResult] = None,
+) -> DiagnosisSummary:
+    if audit is None and workflow is None:
+        return DiagnosisSummary(
+            has_context=False,
+            status="No Data",
+            target_label="",
+        )
+
+    confirmed_checks: List[str] = []
+    target_parts: List[str] = []
+
+    if audit is not None:
+        target_parts.append(f"Audit: {audit.url} ({audit.scanned_at})")
+        if audit.available:
+            confirmed_checks.append(
+                f"Availability & HTTP: Reachable at {audit.final_url} with HTTP {audit.status_code} in {audit.response_time_ms} ms."
+            )
+        else:
+            confirmed_checks.append(
+                f"Availability & HTTP: Target {audit.url} was unreachable during passive scan."
+            )
+        confirmed_checks.append(
+            f"Transport & Redirects: {'HTTPS enabled' if audit.https_used else 'Unencrypted HTTP'} · {audit.redirect_count} redirect hop(s)."
+        )
+        confirmed_checks.append(
+            f"Metadata & Accessibility: Page title \"{audit.page_title}\" · Viewport meta {'present' if audit.has_viewport_meta else 'missing'} · HTML lang {'present' if audit.has_lang_attr else 'missing'} · {audit.missing_alt_count}/{audit.total_images_count} images missing alt."
+        )
+        confirmed_checks.append(
+            f"Links & Forms: Checked {audit.checked_links_count} of {audit.total_links_found} links ({len(audit.broken_links)} broken) · {audit.forms_count} form(s) ({audit.forms_without_labels_count} with unlabeled inputs)."
+        )
+
+    if workflow is not None:
+        target_parts.append(f"Workflow: {workflow.workflow_name} ({workflow.tested_at})")
+        passed_steps = sum(1 for s in workflow.steps if s.passed and not s.skipped)
+        skipped_steps = sum(1 for s in workflow.steps if s.skipped)
+        if workflow.overall_passed:
+            confirmed_checks.append(
+                f"Workflow Verification: {passed_steps} public step(s) passed ({skipped_steps} authenticated step(s) policy-skipped) for {workflow.target_base_url}."
+            )
+        else:
+            confirmed_checks.append(
+                f"Workflow Verification: Failed at Step {workflow.failed_step_index} ({workflow.failed_step_name}) out of {len(workflow.steps)} executed step(s)."
+            )
+
+    items = build_diagnosis_report(audit=audit, workflow=workflow)
+    status = "Issues Detected" if items else "No significant issues detected"
+
+    return DiagnosisSummary(
+        has_context=True,
+        status=status,
+        target_label=" | ".join(target_parts),
+        confirmed_checks=confirmed_checks,
+        items=items,
+    )

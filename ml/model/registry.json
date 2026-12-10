@@ -1,9 +1,9 @@
 {
-  "active_version": "v1.0.0",
-  "artifact_file": "url_classifier_v1.0.0.joblib",
+  "active_version": "v1.0.0-test",
+  "artifact_file": "url_classifier_v1.0.0-test.joblib",
   "algorithm": "LogisticRegression (StandardScaler Pipeline)",
   "random_seed": 42,
-  "trained_at": "2026-12-10T15:01:15.616990+00:00",
+  "trained_at": "2026-12-10T18:59:45.701384+00:00",
   "raw_rows": 201,
   "cleaned_rows": 198,
   "train_rows": 158,
@@ -77,5 +77,5 @@
     0.49743,
     0.564153
   ],
-  "mlflow_run_id": "658b94efeece404e947dd84fe424a6f2"
+  "mlflow_run_id": "7420bca9c070482ebe218dbe8713bd97"
 }
